@@ -1,3 +1,4 @@
+// Version 1.0.7: coalesced aggregate updates and rate-limited refreshes.
 metadata {
     definition(name: "Tapo P316M Matter Power Strip", namespace: "codex", author: "OpenAI") {
         capability "Switch"
@@ -50,7 +51,7 @@ void logsOff() {
     device.updateSetting("logEnable", [value: "false", type: "bool"])
 }
 void discover() {
-    sendEvent(name: "driverVersion", value: "1.0.6", displayed: false, isStateChange: true)
+    sendEvent(name: "driverVersion", value: "1.0.7", displayed: false, isStateChange: true)
     List<Integer> eps = detectOutletEndpoints()
     if (!eps) eps = parseEndpointList(settings.endpointList)
     if (!eps) eps = (1..maxOutlets()).toList()
@@ -254,7 +255,18 @@ private void invokeOutlet(Integer endpoint, Integer commandId) {
     sendHubCommand(new hubitat.device.HubAction(cmd, hubitat.device.Protocol.MATTER))
     if (logEnable) log.debug "Outlet endpoint ${endpoint}: Matter OnOff command ${commandId}"
 }
+// A parent refresh covers all outlets; suppress redundant child reads too.
+private Boolean allowRefresh(String key, Long interval) {
+    Long stamp = now()
+    Long last = (atomicState[key] ?: 0L) as Long
+    Long full = (atomicState.lastFullRefresh ?: 0L) as Long
+    if (stamp - last < interval || stamp - full < interval) return false
+    atomicState[key] = stamp
+    return true
+}
+
 void refresh() {
+    if (!allowRefresh("lastFullRefresh", 10000L)) return
     List<Map<String, String>> paths = []
     List<Integer> outlets = outletEndpoints()
     outlets.each { Integer ep ->
@@ -307,23 +319,23 @@ void parse(String description) {
     if (cluster == onOffCluster() && attr == 0x0000) {
         Boolean onState = truthValue(value)
         if (onState != null) child.parse([[name: "switch", value: onState ? "on" : "off"]])
-        updateAggregateSwitch()
+        queueAggregateUpdate()
     } else if (cluster == powerCluster() && attr == 0x0008) {
         BigDecimal watts = numericMatterValue(value)
         if (watts != null) child.parse([[name: "power", value: (watts / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), unit: "W"]])
-        updateAggregatePower()
+        queueAggregateUpdate()
     } else if (cluster == powerCluster() && attr == 0x000B) {
         BigDecimal millivolts = numericMatterValue(value)
         if (millivolts != null) child.parse([[name: "voltage", value: (millivolts / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), unit: "V"]])
-        updateAggregateVoltage()
+        queueAggregateUpdate()
     } else if (cluster == powerCluster() && attr == 0x000C) {
         BigDecimal milliamps = numericMatterValue(value)
         if (milliamps != null) child.parse([[name: "amperage", value: (milliamps / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), unit: "A"]])
-        updateAggregateCurrent()
+        queueAggregateUpdate()
     } else if (cluster == energyCluster() && attr == 0x0001) {
         BigDecimal kwh = energyKwh(value)
         if (kwh != null) child.parse([[name: "energy", value: kwh.setScale(6, BigDecimal.ROUND_HALF_UP), unit: "kWh"]])
-        updateAggregateEnergy()
+        queueAggregateUpdate()
     }
 }
 private Boolean truthValue(def value) {
@@ -389,6 +401,24 @@ private BigDecimal energyKwh(def value) {
     if (logEnable) log.warn "Could not decode Matter cumulative energy value: ${value}"
     return null
 }
+// Fixed-window batching: continuous reports cannot indefinitely defer updates.
+private void queueAggregateUpdate() {
+    Long stamp = now()
+    Long pending = (atomicState.aggregateQueuedAt ?: 0L) as Long
+    if (pending > 0L && stamp - pending < 15000L) return
+    atomicState.aggregateQueuedAt = stamp
+    runIn(2, "flushAggregates", [overwrite: true])
+}
+
+void flushAggregates() {
+    atomicState.aggregateQueuedAt = 0L
+    updateAggregateSwitch()
+    updateAggregatePower()
+    updateAggregateEnergy()
+    updateAggregateVoltage()
+    updateAggregateCurrent()
+}
+
 private void updateAggregateSwitch() {
     List vals = getChildDevices().collect { it.currentValue("switch") }.findAll { it in ["on", "off"] }
     if (vals) sendEvent(name: "switch", value: vals.contains("on") ? "on" : "off")
@@ -414,8 +444,9 @@ void componentOff(def child) { Integer ep = parseEndpoint(child.getDataValue("en
 void componentRefresh(def child) { Integer ep = parseEndpoint(child.getDataValue("endpoint")); if (ep != null) readEndpoint(ep) }
 void componentInitialize(def child) { componentRefresh(child) }
 private void readEndpoint(Integer ep) {
+    if (!allowRefresh("lastOutletRefresh${ep}".toString(), 10000L)) return
     def child = getChildDevice("${device.deviceNetworkId}-outlet-${ep}")
-    Integer meterEp = parseEndpoint(child?.getDataValue("meterEndpoint")) ?: (ep + 6)
+    Integer meterEp = parseEndpoint(child?.getDataValue("meterEndpoint")) ?: meterEndpointFor(ep, outletEndpoints())
     List<Map<String, String>> paths = [
         matter.attributePath(ep, onOffCluster(), 0x0000),
         matter.attributePath(meterEp, powerCluster(), 0x0008),
