@@ -1,6 +1,7 @@
 /*
  * Hisense Tower API0825UW1D Matter Thermostat
- * Version: 0.4.0 (2026-10-05)
+ * Version: 0.4.1 (2026-12-04)
+ * Rate-limited refreshes, timestamp events and duplicate writes.
  *
  * Hubitat driver for the Matter Thermostat endpoint exposed by this unit.
  * The endpoint advertises Thermostat (0x0201) and Thermostat User Interface
@@ -127,6 +128,7 @@ void parse(Map message) {
 }
 
 private void handleThermostatAttribute(Integer attr, Object raw, Boolean alreadyDecoded) {
+    if (!(attr in [0x0000, 0x0011, 0x0012, 0x001C, 0x0029])) return
     switch (attr) {
         case 0x0000:
             Double localC = alreadyDecoded ? decodedMapTemperature(raw) : decodeSignedTemperature(raw.toString())
@@ -149,10 +151,28 @@ private void handleThermostatAttribute(Integer attr, Object raw, Boolean already
             if (running != null) emitOperatingState(running)
             break
     }
-    sendEvent(name: 'lastMatterUpdate', value: new Date().format("yyyy-MM-dd'T'HH:mm:ssXXX", location.timeZone ?: TimeZone.getDefault()), isStateChange: true)
+    // Publish at most once per minute, including reports received in bursts.
+    Long stamp = now()
+    if (stamp - ((atomicState.lastMatterEventAt ?: 0L) as Long) >= 60000L) {
+        atomicState.lastMatterEventAt = stamp
+        sendEvent(name: 'lastMatterUpdate', value: new Date(stamp).format("yyyy-MM-dd'T'HH:mm:ssXXX", location.timeZone ?: TimeZone.getDefault()))
+    }
 }
 
 void refresh() {
+    Long stamp = now()
+    if (stamp - ((atomicState.lastRefreshAt ?: 0L) as Long) < 5000L) return
+    atomicState.lastRefreshAt = stamp
+    readThermostat()
+}
+
+// Coalesce post-write reads, but do not lose a confirmation due to polling.
+void refreshAfterWrite() {
+    // A recent ordinary refresh is sufficient; never create a retry loop.
+    refresh()
+}
+
+private void readThermostat() {
     List<Map<String, String>> paths = [
         matter.attributePath(ENDPOINT, THERMOSTAT_CLUSTER, 0x0000), // LocalTemperature
         matter.attributePath(ENDPOINT, THERMOSTAT_CLUSTER, 0x0011), // OccupiedCoolingSetpoint
@@ -217,10 +237,11 @@ void setThermostatMode(String mode) {
         return
     }
 
+    if (!allowThermostatWrite("mode", matterMode, normalized == device.currentValue('thermostatMode')?.toString())) return
     List<Map<String, String>> writes = []
     writes.add(matter.attributeWriteRequest(ENDPOINT, THERMOSTAT_CLUSTER, 0x001C, DataType.UINT8, byteHex(matterMode)))
     sendMatter(matter.writeAttributes(writes), "setThermostatMode(${normalized})")
-    runInMillis(1500, 'refresh')
+    runIn(5, 'refreshAfterWrite', [overwrite: true])
 }
 
 void off() { setThermostatMode('off') }
@@ -271,10 +292,37 @@ private void writeSetpoint(Integer attribute, Object value, String eventName) {
 
     BigDecimal celsius = (location.temperatureScale == 'C') ? userValue : (userValue - 32G) * 5G / 9G
     Integer centiC = celsius.multiply(100G).setScale(0, BigDecimal.ROUND_HALF_UP).intValue()
+    // Compare in the same rounded units used for the published event.
+    BigDecimal reported = toHubitatTemperature(centiC / 100.0d)
+    boolean same = false
+    try {
+        def current = device.currentValue(eventName)
+        same = current != null && new BigDecimal(current.toString()).compareTo(reported) == 0
+    } catch (Exception ignored) { }
+    if (!allowThermostatWrite(eventName, centiC, same)) return
     List<Map<String, String>> writes = []
     writes.add(matter.attributeWriteRequest(ENDPOINT, THERMOSTAT_CLUSTER, attribute, DataType.INT16, shortHex(centiC)))
     sendMatter(matter.writeAttributes(writes), "${eventName}=${userValue}")
-    runInMillis(1500, 'refresh')
+    runIn(5, 'refreshAfterWrite', [overwrite: true])
+}
+
+// Suppress identical in-flight commands for 10 seconds. A different request
+// is always allowed, including reversal to the last confirmed value.
+private Boolean allowThermostatWrite(String key, Integer requested, Boolean same) {
+    String stateKey = "pendingWrite_${key}"
+    Map pending = (atomicState[stateKey] ?: [:]) as Map
+    Long stamp = now()
+    boolean active = pending.at != null && stamp - (pending.at as Long) < 10000L
+    if (active && pending.value == requested) return false
+    if (!active && same) return false
+    atomicState[stateKey] = [value: requested, at: stamp]
+    return true
+}
+
+private void confirmThermostatWrite(String key, Integer reported) {
+    String stateKey = "pendingWrite_${key}"
+    Map pending = (atomicState[stateKey] ?: [:]) as Map
+    if (pending.value == reported) atomicState[stateKey] = [:]
 }
 
 private void sendMatter(String command, String label) {
@@ -297,6 +345,7 @@ private void emitTemperature(Double celsius) {
 }
 
 private void emitSetpoint(String name, Double celsius) {
+    confirmThermostatWrite(name, Math.round(celsius * 100.0d) as Integer)
     BigDecimal value = toHubitatTemperature(celsius)
     String unit = location.temperatureScale ?: 'F'
     sendEvent(name: name, value: value, unit: unit, descriptionText: "${device.displayName} ${name} is ${value}°${unit}")
@@ -307,6 +356,7 @@ private void emitSetpoint(String name, Double celsius) {
 }
 
 private void emitMode(Integer matterMode) {
+    confirmThermostatWrite("mode", matterMode)
     String mode
     switch (matterMode) {
         case 0: mode = 'off'; break
