@@ -5,8 +5,7 @@
  * open/close reporting. Device settings 1-27 are exposed below.
  */
 import groovy.transform.Field
-
-@Field static final String DRIVER_VERSION = "1.2.2"
+@Field static final String DRIVER_VERSION = "1.2.3"
 @Field static final Map COMMAND_CLASS_VERSIONS = [
     0x20: 1, // Basic
     0x25: 1, // Switch Binary
@@ -15,7 +14,6 @@ import groovy.transform.Field
     0x70: 4, // Configuration
     0x71: 8  // Notification
 ]
-
 @Field static final Map<Integer, Map> PARAMETERS = [
     1:  [title: "On / Off Status After Power Failure", size: 1, options: [0:"0: All relays OFF", 1:"1: Restore last state", 2:"2: All relays ON", 3:"3: R1 restore / R2 ON", 4:"4: R2 restore / R1 ON"]],
     2:  [title: "Input Type for S1C terminals", size: 1, options: [0:"0: Momentary (for lights only)", 1:"1: Toggle switch (ON/OFF)", 2:"2: Toggle switch (state change)", 3:"3: Garage door momentary", 4:"4: Water sensor", 5:"5: Heat sensor", 6:"6: Motion sensor", 7:"7: Open/close contact sensor", 8:"8: Carbon monoxide sensor", 9:"9: Carbon dioxide sensor", 10:"10: Dry contact switch/sensor", 11:"11: Garage door with wired sensor"]],
@@ -38,7 +36,6 @@ import groovy.transform.Field
     26: [title: "Input Trigger Duration S2", size: 1, range: "0..100", description: "1 = 0.1 second; 100 = 10 seconds.", minFirmware: 1.30],
     27: [title: "Fixed Input Actions", size: 1, options: [0:"0: Disabled", 1:"1: S1 ON R1, S2 OFF R1", 2:"2: S1 ON R2, S2 OFF R2", 3:"3: S1 ON both, S2 OFF both"], minFirmware: 1.30]
 ]
-
 metadata {
     definition(
         name: "Zooz ZEN17 Relay and Contact Children",
@@ -51,7 +48,7 @@ metadata {
         fingerprint mfr: "027A", prod: "7000", deviceId: "A00A", inClusters: "0x5E,0x25,0x20,0x85,0x8E,0x59,0x55,0x86,0x72,0x5A,0x73,0x70,0x60,0x9F,0x6C,0x7A,0x71,0x30", controllerType: "ZWV"
     }
     preferences {
-        input name: "helpInfo", type: "paragraph", title: "ZEN17 input setup", description: "For two open/close sensors, set parameters 2 and 3 to 7 (value 7 = open/close contact sensor mode). If open/closed states are reversed, set parameter 19 and/or 20 to 7 as well (the reversal value must match the input type). Set parameters 10 and 11 to 0 to report S1/S2 input changes only; 0 means the input will not activate its relay. Set either to 1 if that input should also activate its relay. Use relay timer parameters 6/8 and 15/17 to make relay ON commands momentary."
+        input name: "helpInfo", type: "paragraph", title: "ZEN17 input setup", description: "For two open/close sensors, set parameters 2 and 3 to 7 (value 7 = open/close contact sensor mode). If open/closed states are reversed, set parameter 19 and/or 20 to 7 as well (the reversal value must match the input type). Set parameters 10 and 11 to 0 to report S1/S2 input changes only; 0 means the input will not activate its relay. Set either to 1 if that input should also activate its relay.\nUse relay timer parameters 6/8 and 15/17 to make relay ON commands momentary."
         PARAMETERS.each { Integer number, Map param ->
             String settingName = "configParam${number}"
             String desc = "Parameter #${number}; current device value is populated after Configure/Refresh."
@@ -66,7 +63,6 @@ metadata {
         }
     }
 }
-
 void installed() {
     createChildren()
     state.remove("paramsLoaded")
@@ -77,7 +73,6 @@ void updated() {
     createChildren()
     configure()
 }
-
 void configure() {
     createChildren()
     List<String> cmds = [secure(zwave.multiChannelV3.multiChannelEndPointGet().format())]
@@ -96,7 +91,6 @@ void configure() {
     refreshCommands().each { cmds << it }
     sendCommands(cmds)
 }
-
 void refresh() {
     List<String> cmds = []
     PARAMETERS.each { Integer number, Map param ->
@@ -105,7 +99,6 @@ void refresh() {
     refreshCommands().each { cmds << it }
     sendCommands(cmds)
 }
-
 private List<String> refreshCommands() {
     List<String> cmds = [
         secure(zwave.switchBinaryV1.switchBinaryGet().format()),
@@ -118,14 +111,12 @@ private List<String> refreshCommands() {
     ]
     return cmds
 }
-
 void createChildren() {
     createChild("relay-1", "Generic Component Switch", "Relay 1", "relay1")
     createChild("relay-2", "Generic Component Switch", "Relay 2", "relay2")
     createChild("sensor-1", "Generic Component Contact Sensor", "S1 Contact Sensor", "sensor1")
     createChild("sensor-2", "Generic Component Contact Sensor", "S2 Contact Sensor", "sensor2")
 }
-
 private void createChild(String suffix, String typeName, String childName, String componentName) {
     String childDni = "${device.deviceNetworkId}-${suffix}"
     if (!getChildDevice(childDni)) {
@@ -135,7 +126,6 @@ private void createChild(String suffix, String typeName, String childName, Strin
         ])
     }
 }
-
 void parse(String description) {
     if (!description) return
     def cmd = zwave.parse(description, COMMAND_CLASS_VERSIONS)
@@ -146,7 +136,6 @@ void zwaveEvent(hubitat.zwave.commands.multichannelv3.MultiChannelCmdEncap cmd) 
     def encapsulated = cmd.encapsulatedCommand(COMMAND_CLASS_VERSIONS)
     if (encapsulated) zwaveEvent(encapsulated, cmd.sourceEndPoint as Integer)
 }
-
 void zwaveEvent(hubitat.zwave.commands.configurationv4.ConfigurationReport cmd) {
     Integer number = cmd.parameterNumber as Integer
     Map param = PARAMETERS[number]
@@ -165,7 +154,6 @@ void zwaveEvent(hubitat.zwave.commands.configurationv4.ConfigurationReport cmd) 
     }
     if (PARAMETERS.keySet().every { values.containsKey("${it}") }) state.paramsLoaded = true
 }
-
 void zwaveEvent(hubitat.zwave.commands.switchbinaryv1.SwitchBinaryReport cmd, Integer ep = 0) {
     updateRelay(ep, cmd.value ? "on" : "off")
 }
@@ -173,7 +161,6 @@ void zwaveEvent(hubitat.zwave.commands.switchbinaryv1.SwitchBinaryReport cmd, In
 void zwaveEvent(hubitat.zwave.commands.basicv1.BasicReport cmd, Integer ep = 0) {
     updateRelay(ep, cmd.value ? "on" : "off")
 }
-
 void zwaveEvent(hubitat.zwave.commands.notificationv8.NotificationReport cmd, Integer ep = 0) {
     log.info "Contact notification: type=${cmd.notificationType}, event=${cmd.event}, endpoint=${ep}"
     if (cmd.notificationType == 0x06) {
@@ -181,18 +168,26 @@ void zwaveEvent(hubitat.zwave.commands.notificationv8.NotificationReport cmd, In
         else if (cmd.event == 0x17) updateContact(ep, "closed")
     }
 }
-
 void zwaveEvent(hubitat.zwave.commands.sensorbinaryv2.SensorBinaryReport cmd, Integer ep = 0) {
     log.info "Sensor Binary report: sensorType=${cmd.sensorType}, value=${cmd.sensorValue}, endpoint=${ep}"
-    if (cmd.sensorType == 10 || cmd.sensorType == 0) {
-        updateContact(ep, cmd.sensorValue ? "open" : "closed")
+
+    // V1 Sensor Binary reports do not include a sensor type.
+    if (cmd.sensorType == null || cmd.sensorType == 10 || cmd.sensorType == 0) {
+        if (cmd.sensorValue == 0xFF) {
+            updateContact(ep, "open")
+        } else if (cmd.sensorValue == 0x00) {
+            updateContact(ep, "closed")
+        } else {
+            log.warn "Unexpected Sensor Binary value: ${cmd.sensorValue}, endpoint=${ep}"
+        }
+    } else {
+        log.warn "Ignoring unsupported sensor type: ${cmd.sensorType}, endpoint=${ep}"
     }
 }
 
 void zwaveEvent(hubitat.zwave.commands.multichannelv3.MultiChannelEndPointReport cmd) {
     log.info "ZEN17 reports ${cmd.endPoints} multi-channel endpoints"
 }
-
 void zwaveEvent(hubitat.zwave.Command cmd, Integer ep = 0) {
     log.debug "Unhandled Z-Wave command ${cmd} from endpoint ${ep}"
 }
@@ -201,7 +196,6 @@ void componentOn(deviceWrapper) {
     Integer ep = relayEndpoint(deviceWrapper)
     if (ep) sendCommands([secure(endpointCommand(ep, zwave.switchBinaryV1.switchBinarySet(switchValue: 0xFF)))])
 }
-
 void componentOff(deviceWrapper) {
     Integer ep = relayEndpoint(deviceWrapper)
     if (ep) sendCommands([secure(endpointCommand(ep, zwave.switchBinaryV1.switchBinarySet(switchValue: 0x00)))])
@@ -211,7 +205,6 @@ void componentRefresh(deviceWrapper) {
     Integer ep = relayEndpoint(deviceWrapper)
     if (ep) sendCommands([secure(endpointCommand(ep, zwave.switchBinaryV1.switchBinaryGet()))])
 }
-
 private Integer relayEndpoint(deviceWrapper) {
     String dni = deviceWrapper?.deviceNetworkId?.toString() ?: ""
     if (dni.endsWith("-relay-1")) return 1
@@ -223,7 +216,6 @@ private void updateRelay(Integer ep, String value) {
     if (ep == null || ep < 1 || ep > 2) return
     getChildDevice("${device.deviceNetworkId}-relay-${ep}")?.sendEvent(name: "switch", value: value, descriptionText: "Relay ${ep} is ${value}")
 }
-
 private void updateContact(Integer ep, String value) {
     if (ep == null || ep < 1 || ep > 2) {
         log.warn "Ignoring contact state ${value} from unexpected endpoint ${ep}"
@@ -232,7 +224,6 @@ private void updateContact(Integer ep, String value) {
     log.info "S${ep} contact reports ${value}"
     getChildDevice("${device.deviceNetworkId}-sensor-${ep}")?.sendEvent(name: "contact", value: value, descriptionText: "S${ep} contact is ${value}")
 }
-
 private String endpointCommand(Integer ep, hubitat.zwave.Command command) {
     return zwave.multiChannelV3.multiChannelCmdEncap(destinationEndPoint: ep).encapsulate(command).format()
 }
@@ -240,7 +231,6 @@ private String endpointCommand(Integer ep, hubitat.zwave.Command command) {
 private String secure(String command) {
     return zwaveSecureEncap(command)
 }
-
 private Integer safeInt(value) {
     try {
         if (value == null) return null
