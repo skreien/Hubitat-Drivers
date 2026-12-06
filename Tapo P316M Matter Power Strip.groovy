@@ -1,9 +1,13 @@
-// Version 1.0.7: coalesced aggregate updates and rate-limited refreshes.
+// Tapo P316M Matter Power Strip - parent driver v1.0.9
+// No energy monitoring: no energy capability, subscriptions, reads, decoding or events.
+// Power reporting is opt-in to preserve the stable switch-only diagnostic baseline.
+// Avoids persistent state writes, aggregate scheduling and duplicate child events in parse().
+// Physically verify critical aquarium loads before changing hub device control.
+
 metadata {
     definition(name: "Tapo P316M Matter Power Strip", namespace: "codex", author: "OpenAI") {
         capability "Switch"
         capability "Power Meter"
-        capability "Energy Meter"
         capability "Voltage Measurement"
         capability "CurrentMeter"
         capability "Refresh"
@@ -20,57 +24,87 @@ metadata {
     }
     preferences {
         input name: "endpointList", type: "string", title: "Outlet Matter endpoints", description: "Comma-separated endpoint IDs. Discover fills this from the device when available.", defaultValue: "1,2,3,4,5,6"
-        input name: "enableScheduledRefresh", type: "bool", title: "Enable scheduled metering refresh", description: "Optional backup polling when Matter reports are delayed. Matter subscriptions continue even when disabled.", defaultValue: false
+        input name: "enableScheduledRefresh", type: "bool", title: "Enable scheduled power refresh", description: "Optional backup polling when power reports are delayed. Matter subscriptions continue even when disabled.", defaultValue: false
         input name: "scheduledRefreshInterval", type: "enum", title: "Scheduled refresh interval", options: ["15": "15 minutes", "30": "30 minutes", "45": "45 minutes", "60": "60 minutes"], defaultValue: "15", required: true
+        input name: "enablePowerReports", type: "bool", title: "Enable instantaneous power reporting", description: "OFF keeps switch-only diagnostic mode. ON subscribes to 0x0090/0x0008 power reports only; cumulative monitoring is removed.", defaultValue: false
+        input name: "powerChangeThreshold", type: "enum", title: "Minimum power change to publish", options: ["0": "Every difference", "0.1": "0.1 W", "0.5": "0.5 W (recommended)", "1": "1 W", "2": "2 W", "5": "5 W"], defaultValue: "0.5", required: true
+        input name: "matterReportMinSeconds", type: "enum", title: "Minimum Matter report interval", description: "Request a slower push-report cadence to reduce hub processing. Independent of scheduled refresh. The device controls actual reporting times.", options: ["30": "30 seconds (original behavior)", "60": "60 seconds (reduced load)", "120": "2 minutes (lower load)", "300": "5 minutes (lowest load)"], defaultValue: "30", required: true
         input name: "logEnable", type: "bool", title: "Enable debug logging", defaultValue: false
     }
 }
 private Integer onOffCluster() { 0x0006 }
 private Integer powerCluster() { 0x0090 }
-private Integer energyCluster() { 0x0091 }
 private Integer maxOutlets() { 6 }
 
+// Avoid full discovery during routine preference changes.
 void installed() {
     discover()
 }
 
 void updated() {
     if (logEnable) runIn(1800, "logsOff")
-    discover()
+    // Retire any aggregate-batching jobs left by older releases.
+    unschedule("flushAggregates")
+    if (!(getChildDevices() ?: [])) {
+        discover()
+    } else {
+        configure()
+    }
 }
 
 void initialize() {
-    discover()
+    configure()
 }
 
 void configure() {
-    discover()
+    unschedule("flushAggregates")
+    if (device.currentValue("driverVersion")?.toString() != "1.0.9") {
+        sendEvent(name: "driverVersion", value: "1.0.9", displayed: false)
+    }
+    configureScheduledRefresh()
+    subscribeToReports()
 }
 
 void logsOff() {
     device.updateSetting("logEnable", [value: "false", type: "bool"])
 }
+
+private Boolean isPowerEnabled() {
+    // Fail closed on upgrade: do not inherit enableMeteringReports from older versions.
+    // The device remains switch-only until power reporting is explicitly enabled.
+    return settings.enablePowerReports in [true, "true"]
+}
+
 void discover() {
-    sendEvent(name: "driverVersion", value: "1.0.7", displayed: false, isStateChange: true)
+    if (device.currentValue("driverVersion")?.toString() != "1.0.9") {
+        sendEvent(name: "driverVersion", value: "1.0.9", displayed: false)
+    }
     List<Integer> eps = detectOutletEndpoints()
     if (!eps) eps = parseEndpointList(settings.endpointList)
     if (!eps) eps = (1..maxOutlets()).toList()
     eps = eps.unique().findAll { it > 0 }.take(maxOutlets()).sort()
     if (!eps) {
-        log.warn "${device.displayName}: No outlet endpoints found. Set the endpoint list preference and run Discover."
+        log.warn "${device.displayName}: No outlet endpoints found."
         return
     }
-    log.info "${device.displayName}: Discovery selected outlet endpoints ${eps} (configured list: ${settings.endpointList ?: 'empty'})."
-    device.updateSetting("endpointList", [value: eps.join(","), type: "string"])
+    String configured = eps.join(",")
+    if (settings.endpointList?.toString() != configured) {
+        device.updateSetting("endpointList", [value: configured, type: "string"])
+    }
     syncChildren(eps)
-    log.info "${device.displayName}: Discovery finished; Hubitat reports ${getChildDevices().size()} child device(s)."
-    subscribeToReports()
-    configureScheduledRefresh()
-    // Always read current values after discovery/configuration, even when
-    // recurring refresh is disabled. Manual Refresh remains available.
-    refresh()
+    // Parent aggregates must not trigger unnecessary events after driver upgrades.
+    updateAggregateSwitch()
+    if (isPowerEnabled()) {
+        updateAggregatePower()
+        updateAggregateVoltage()
+        updateAggregateCurrent()
+    }
+    configure()
+    // No automatic full-attribute read: the Matter subscription sends the initial snapshot.
 }
 
+// Old scheduled aggregate callbacks are harmless after upgrading from the GitHub 1.0.7 variant.
+void flushAggregates() { }
 private Boolean isScheduledRefreshEnabled() {
     return settings.enableScheduledRefresh in [true, "true"]
 }
@@ -88,19 +122,19 @@ private void configureScheduledRefresh() {
     // and cancel a pending one-shot job when settings change or are disabled.
     unschedule("refresh")
     unschedule("scheduledRefresh")
-    if (!isScheduledRefreshEnabled()) {
-        if (logEnable) log.debug "Scheduled metering refresh disabled; Matter subscription remains active."
+    if (!isScheduledRefreshEnabled() || !isPowerEnabled()) {
+        if (logEnable) log.debug "Scheduled power refresh inactive."
         return
     }
     Integer minutes = scheduledRefreshMinutes()
     // A self-rescheduling one-shot job supports a true 45-minute cadence;
     // cron-style */45 minutes would cause a 15-minute gap each hour.
     runIn(minutes * 60, "scheduledRefresh", [overwrite: true])
-    log.info "${device.displayName}: Scheduled metering refresh enabled every ${minutes} minutes."
+    log.info "${device.displayName}: Scheduled power refresh enabled every ${minutes} minutes."
 }
 void scheduledRefresh() {
     // The guard ensures a queued job cannot refresh after the option is off.
-    if (!isScheduledRefreshEnabled()) return
+    if (!isScheduledRefreshEnabled() || !isPowerEnabled()) return
     Integer minutes = scheduledRefreshMinutes()
     // Queue the next run before attempting the read, so a transient failure
     // does not permanently stop future scheduled refreshes.
@@ -138,7 +172,7 @@ private List<Integer> detectMeterEndpoints() {
             def tokens = clusterList instanceof Collection ? clusterList : clusterList.toString().split(/[,;\s\[\]]+/).findAll { it }
             tokens.any { token ->
                 Integer id = parseClusterId(token)
-                id == powerCluster() || id == energyCluster()
+                id == powerCluster()
             }
         }
         if (ep != null && ep > 0 && hasElectrical) found << ep
@@ -156,8 +190,8 @@ private Integer parseClusterId(def value) {
     if (s ==~ /[0-9]+/) return Integer.parseInt(s, 10)
     return parseMatterId(s)
 }
-private Integer meterEndpointFor(Integer outletEp, List<Integer> outletEps) {
-    List<Integer> meterEps = detectMeterEndpoints()
+private Integer meterEndpointFor(Integer outletEp, List<Integer> outletEps, List<Integer> meterEps) {
+    meterEps = meterEps ?: []
     // The observed P316M reports both OnOff and electrical measurements on
     // endpoints 1-6. Prefer the same endpoint when the fingerprint confirms it.
     if (meterEps.contains(outletEp)) return outletEp
@@ -191,26 +225,28 @@ private List<Integer> parseEndpointList(def value) {
     return value.toString().split(/[,;\s]+/).collect { parseEndpoint(it) }.findAll { it != null && it > 0 }
 }
 private void syncChildren(List<Integer> endpoints) {
-    endpoints.each { Integer ep ->
+    List<Integer> meterEps = detectMeterEndpoints()
+    endpoints.eachWithIndex { Integer ep, Integer index ->
         String dni = "${device.deviceNetworkId}-outlet-${ep}"
         def child = getChildDevice(dni)
         if (!child) {
-            log.info "${device.displayName}: Creating outlet ${ep} with child driver codex:Tapo P316M Outlet."
-            child = addChildDevice("codex", "Tapo P316M Outlet", dni, [name: "${device.displayName} Outlet ${ep}", label: "${device.displayName} Outlet ${ep}", isComponent: true])
+            log.info "${device.displayName}: Creating outlet ${ep}."
+            child = addChildDevice("codex", "Tapo P316M Outlet", dni,
+                [name: "${device.displayName} Outlet ${ep}", label: "${device.displayName} Outlet ${ep}", isComponent: true])
         }
         if (!child) {
-            log.error "${device.displayName}: Child creation returned no device for outlet endpoint ${ep}. Confirm codex:Tapo P316M Outlet is saved in Drivers Code."
+            log.error "${device.displayName}: Could not create child for endpoint ${ep}."
             return
         }
-        Integer meterEp = meterEndpointFor(ep, endpoints)
-        child.updateDataValue("endpoint", ep.toString())
-        child.updateDataValue("outletNumber", (endpoints.indexOf(ep) + 1).toString())
-        child.updateDataValue("meterEndpoint", meterEp.toString())
-        if (logEnable) log.debug "Outlet ${ep} metering endpoint: ${meterEp}"
-        child.sendEvent(name: "driverVersion", value: "1.0.0", displayed: false, isStateChange: true)
+        Integer meterEp = meterEndpointFor(ep, endpoints, meterEps)
+        Map<String, String> desired = [endpoint: ep.toString(), outletNumber: (index + 1).toString(), meterEndpoint: meterEp.toString()]
+        desired.each { key, val ->
+            if (child.getDataValue(key) != val) child.updateDataValue(key, val)
+        }
+        // The child driver's own installed()/updated() sets its version.
+        // Do not force a stale version event from the parent during discovery.
+        if (logEnable) log.debug "Outlet ${ep}: switch and meter endpoint ${meterEp}"
     }
-    def currentChildren = getChildDevices() ?: []
-    log.info "${device.displayName}: Child sync sees ${currentChildren.size()} child device(s): ${currentChildren.collect { it.deviceNetworkId }}."
 }
 void on() { allOn() }
 void off() { allOff() }
@@ -240,10 +276,14 @@ private def childByOutletNumber(Integer number) {
     getChildDevices().find { it.getDataValue("outletNumber") == number?.toString() }
 }
 private def childByMeterEndpoint(Integer endpoint) {
-    // Prefer the explicit discovery mapping, but don't discard direct outlet
-    // reports if an older version saved an incorrect metering endpoint.
-    def child = getChildDevices().find { it.getDataValue("meterEndpoint") == endpoint?.toString() }
-    return child ?: getChildDevice("${device.deviceNetworkId}-outlet-${endpoint}")
+    if (endpoint == null) return null
+    // This P316M reports switching and power on the same outlet endpoint.
+    // Direct lookup avoids scanning all children on every power packet.
+    def direct = getChildDevice("${device.deviceNetworkId}-outlet-${endpoint}")
+    if (direct && (direct.getDataValue("meterEndpoint") in [null, "", endpoint.toString()])) return direct
+    // Retain support for devices advertising a separate meter endpoint.
+    def mapped = getChildDevices().find { it.getDataValue("meterEndpoint") == endpoint.toString() }
+    return mapped ?: direct
 }
 
 private List<Integer> outletEndpoints() {
@@ -255,27 +295,23 @@ private void invokeOutlet(Integer endpoint, Integer commandId) {
     sendHubCommand(new hubitat.device.HubAction(cmd, hubitat.device.Protocol.MATTER))
     if (logEnable) log.debug "Outlet endpoint ${endpoint}: Matter OnOff command ${commandId}"
 }
-// A parent refresh covers all outlets; suppress redundant child reads too.
-private Boolean allowRefresh(String key, Long interval) {
-    Long stamp = now()
-    Long last = (atomicState[key] ?: 0L) as Long
-    Long full = (atomicState.lastFullRefresh ?: 0L) as Long
-    if (stamp - last < interval || stamp - full < interval) return false
-    atomicState[key] = stamp
-    return true
-}
-
 void refresh() {
-    if (!allowRefresh("lastFullRefresh", 10000L)) return
-    List<Map<String, String>> paths = []
+    List paths = []
     List<Integer> outlets = outletEndpoints()
+    List<Integer> meterEps = null
     outlets.each { Integer ep ->
-        Integer meterEp = meterEndpointFor(ep, outlets)
         paths << matter.attributePath(ep, onOffCluster(), 0x0000)
-        paths << matter.attributePath(meterEp, powerCluster(), 0x0008)
-        paths << matter.attributePath(meterEp, powerCluster(), 0x000B)
-        paths << matter.attributePath(meterEp, powerCluster(), 0x000C)
-        paths << matter.attributePath(meterEp, energyCluster(), 0x0001)
+        if (isPowerEnabled()) {
+            def child = getChildDevice("${device.deviceNetworkId}-outlet-${ep}")
+            Integer meterEp = parseEndpoint(child?.getDataValue("meterEndpoint"))
+            if (meterEp == null) {
+                if (meterEps == null) meterEps = detectMeterEndpoints()
+                meterEp = meterEndpointFor(ep, outlets, meterEps)
+            }
+            paths << matter.attributePath(meterEp, powerCluster(), 0x0008)
+            paths << matter.attributePath(meterEp, powerCluster(), 0x000B)
+            paths << matter.attributePath(meterEp, powerCluster(), 0x000C)
+        }
     }
     if (paths) sendHubCommand(new hubitat.device.HubAction(matter.readAttributes(paths), hubitat.device.Protocol.MATTER))
 }
@@ -288,55 +324,106 @@ private void subscribeToReports() {
     // Allow Matter to clear the old subscription before creating the next one.
     runIn(5, "establishSubscriptions", [overwrite: true])
 }
-void establishSubscriptions() {
-    // Three wildcard paths, one Matter subscription. Limit reports to relevant attributes.
-    List<Map<String, String>> paths = [
-        matter.attributePath(0xFFFF, onOffCluster(), 0x0000),
-        matter.attributePath(0xFFFF, powerCluster(), 0x0008),
-        matter.attributePath(0xFFFF, energyCluster(), 0x0001)
-    ]
-    String subscribeCommand = matter.subscribe(30, 300, paths)
-    sendHubCommand(new hubitat.device.HubAction(subscribeCommand, hubitat.device.Protocol.MATTER))
-    if (logEnable) log.debug "Matter subscription requested (OnOff/ActivePower/CumulativeEnergyImported, wildcard endpoints)."
+private Integer matterReportMinInterval() {
+    Integer seconds
+    try {
+        seconds = Integer.parseInt(settings.matterReportMinSeconds?.toString() ?: "30")
+    } catch (Exception ignored) {
+        seconds = 30
+    }
+    return (seconds in [30, 60, 120, 300]) ? seconds : 30
 }
+void establishSubscriptions() {
+    List paths = [matter.attributePath(0xFFFF, onOffCluster(), 0x0000)]
+    if (isPowerEnabled()) {
+        paths << matter.attributePath(0xFFFF, powerCluster(), 0x0008)
+    }
+    Integer minSeconds = matterReportMinInterval()
+    Integer maxSeconds = Math.max(300, minSeconds * 3)
+    String cmd = matter.subscribe(minSeconds, maxSeconds, paths)
+    if (cmd) sendHubCommand(new hubitat.device.HubAction(cmd, hubitat.device.Protocol.MATTER))
+    if (logEnable) log.debug "Matter subscribed (${isPowerEnabled() ? 'switch + power' : 'switch only'}) ${minSeconds}-${maxSeconds}s."
+}
+
 void parse(String description) {
+    // This is the hottest execution path. No persistent state writes or scheduled jobs.
     Map msg = matter.parseDescriptionAsMap(description)
     if (!msg) return
-    if (logEnable) log.debug "Matter report: ${msg}"
-    Integer ep = parseEndpoint(msg.endpoint ?: msg.endpointId)
     Integer cluster = parseMatterId(msg.cluster)
     Integer attr = parseMatterId(msg.attrId ?: msg.attribute)
-    if (ep == null || cluster == null || attr == null) return
-    boolean isOnOff = cluster == onOffCluster()
-    def child = isOnOff ? getChildDevice("${device.deviceNetworkId}-outlet-${ep}") : childByMeterEndpoint(ep)
-    if (!child) {
-        if (logEnable && (cluster == powerCluster() || cluster == energyCluster())) {
-            log.warn "No child for Matter metering report on endpoint ${ep}, cluster ${msg.cluster}"
-        }
-        return
-    }
+    if (cluster == null || attr == null) return
+    boolean isSwitch = cluster == onOffCluster() && attr == 0x0000
+    boolean isPower = cluster == powerCluster() && attr == 0x0008
+    boolean isVoltage = cluster == powerCluster() && attr == 0x000B
+    boolean isCurrent = cluster == powerCluster() && attr == 0x000C
+    // Explicitly reject everything except OnOff and optional electrical power
+    // measurements. Energy cluster 0x0091 is never decoded or published.
+    if (!isSwitch && !(isPowerEnabled() && (isPower || isVoltage || isCurrent))) return
+    Integer ep = parseEndpoint(msg.endpoint ?: msg.endpointId)
+    if (ep == null || ep < 1) return
+    def child = isSwitch ? getChildDevice("${device.deviceNetworkId}-outlet-${ep}") : childByMeterEndpoint(ep)
+    if (!child) return
     def value = msg.value
-    if (cluster == onOffCluster() && attr == 0x0000) {
+    if (isSwitch) {
         Boolean onState = truthValue(value)
-        if (onState != null) child.parse([[name: "switch", value: onState ? "on" : "off"]])
-        queueAggregateUpdate()
-    } else if (cluster == powerCluster() && attr == 0x0008) {
-        BigDecimal watts = numericMatterValue(value)
-        if (watts != null) child.parse([[name: "power", value: (watts / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), unit: "W"]])
-        queueAggregateUpdate()
-    } else if (cluster == powerCluster() && attr == 0x000B) {
-        BigDecimal millivolts = numericMatterValue(value)
-        if (millivolts != null) child.parse([[name: "voltage", value: (millivolts / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), unit: "V"]])
-        queueAggregateUpdate()
-    } else if (cluster == powerCluster() && attr == 0x000C) {
-        BigDecimal milliamps = numericMatterValue(value)
-        if (milliamps != null) child.parse([[name: "amperage", value: (milliamps / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), unit: "A"]])
-        queueAggregateUpdate()
-    } else if (cluster == energyCluster() && attr == 0x0001) {
-        BigDecimal kwh = energyKwh(value)
-        if (kwh != null) child.parse([[name: "energy", value: kwh.setScale(6, BigDecimal.ROUND_HALF_UP), unit: "kWh"]])
-        queueAggregateUpdate()
+        if (onState != null) updateChildReading(child, "switch", onState ? "on" : "off", null)
+    } else if (isPower) {
+        BigDecimal raw = numericMatterValue(value)
+        if (raw != null) updateChildReading(child, "power", (raw / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), "W")
+    } else if (isVoltage) {
+        BigDecimal raw = numericMatterValue(value)
+        if (raw != null) updateChildReading(child, "voltage", (raw / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), "V")
+    } else if (isCurrent) {
+        BigDecimal raw = numericMatterValue(value)
+        if (raw != null) updateChildReading(child, "amperage", (raw / 1000G).setScale(3, BigDecimal.ROUND_HALF_UP), "A")
     }
+}
+
+private BigDecimal configuredThreshold(String key, String fallback) {
+    try { return new BigDecimal(settings[key]?.toString() ?: fallback) }
+    catch (Exception ignored) { return new BigDecimal(fallback) }
+}
+
+private Boolean shouldPublish(def oldValue, def value, String attribute) {
+    if (oldValue == null) return true
+    if (attribute == "switch") return oldValue.toString() != value.toString()
+    BigDecimal current
+    BigDecimal previous
+    try {
+        current = new BigDecimal(value.toString())
+        previous = new BigDecimal(oldValue.toString())
+    } catch (Exception ignored) {
+        return oldValue.toString() != value.toString()
+    }
+    if (current.compareTo(previous) == 0) return false
+    // Never hide transitions to/from zero power or current.
+    if (attribute in ["power", "amperage"] && ((current == 0G) != (previous == 0G))) return true
+    BigDecimal threshold = attribute == "power" ? configuredThreshold("powerChangeThreshold", "0.5") :
+        (attribute == "voltage" ? 0.5G : 0.01G)
+    return (current - previous).abs() >= threshold
+}
+
+private void updateChildReading(def child, String attribute, def value, String units) {
+    // Stop before child.parse/sendEvent unless a material change occurred.
+    if (!shouldPublish(child.currentValue(attribute), value, attribute)) return
+    Map event = [name: attribute, value: value]
+    if (units != null) event.unit = units
+    child.parse([event])
+    switch (attribute) {
+        case "switch": updateAggregateSwitch(child, value); break
+        case "power": updateAggregatePower(child, value); break
+        case "voltage": updateAggregateVoltage(child, value); break
+        case "amperage": updateAggregateCurrent(child, value); break
+    }
+}
+
+private Boolean sameReading(def oldValue, def newValue) {
+    if (oldValue == null) return false
+    if (newValue instanceof Number) {
+        try { return new BigDecimal(oldValue.toString()).compareTo(new BigDecimal(newValue.toString())) == 0 }
+        catch (Exception ignored) { return false }
+    }
+    return oldValue.toString() == newValue.toString()
 }
 private Boolean truthValue(def value) {
     if (value instanceof Boolean) return value
@@ -351,7 +438,7 @@ private Boolean truthValue(def value) {
 private BigDecimal numericMatterValue(def value) {
     if (value instanceof Number) return new BigDecimal(value.toString())
     if (value instanceof Map) {
-        def candidate = value.energy ?: value.value ?: value.rawValue ?: value[0] ?: value["0"]
+        def candidate = value.value ?: value.rawValue ?: value[0] ?: value["0"]
         if (candidate != null) return numericMatterValue(candidate)
     }
     if (value instanceof List && value.size() == 1) return numericMatterValue(value[0])
@@ -363,96 +450,48 @@ private BigDecimal numericMatterValue(def value) {
     // Matter reports are hexadecimal strings even when every character is a decimal digit.
     return new BigInteger(hex, 16) as BigDecimal
 }
-private BigDecimal energyKwh(def value) {
-    if (value instanceof Map) {
-        def candidate = value.energy ?: value.CumulativeEnergyImported ?: value.value ?: value[0] ?: value["0"]
-        if (candidate != null) return energyKwh(candidate)
-    }
-    if (value instanceof List && value.size() == 1) return energyKwh(value[0])
-    if (value instanceof Number) return new BigDecimal(value.toString()) / 1000000G
-    if (value == null) return null
-    String s = value.toString().trim()
-    if (s ==~ /-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/) {
-        return new BigDecimal(s) / 1000000G
-    }
-    String hex = s.replaceAll(/[^0-9a-fA-F]/, "")
-    if (hex.length() >= 8 && hex.startsWith("15")) {
-        Integer control = Integer.parseInt(hex.substring(2, 4), 16)
-        Integer tagControl = (control >> 5) & 0x07
-        Integer type = control & 0x1F
-        Integer cursor = 4
-        if (tagControl == 1 && hex.substring(cursor, cursor + 2) == "00" && type >= 0 && type <= 7) {
-            cursor += 2
-            Integer byteCount = type in [0, 4] ? 1 : (type in [1, 5] ? 2 : (type in [2, 6] ? 4 : 8))
-            Integer end = cursor + (byteCount * 2)
-            if (hex.length() >= end) {
-                String bytes = hex.substring(cursor, end)
-                String bigEndian = (0..<byteCount).collect { i -> bytes.substring(i * 2, i * 2 + 2) }.reverse().join("")
-                BigInteger raw = new BigInteger(bigEndian, 16)
-                if (type <= 3 && raw.testBit((byteCount * 8) - 1)) raw = raw - (BigInteger.ONE << (byteCount * 8))
-                return (raw as BigDecimal) / 1000000G
-            }
-        }
-    }
-    // Some Hubitat versions expose an already-decoded scalar instead of the TLV struct.
-    if (hex ==~ /[0-9a-fA-F]{2,16}/) {
-        return (new BigInteger(hex, 16) as BigDecimal) / 1000000G
-    }
-    if (logEnable) log.warn "Could not decode Matter cumulative energy value: ${value}"
-    return null
+private void publishAggregate(String attribute, def value, String unit = null) {
+    if (value == null || sameReading(device.currentValue(attribute), value)) return
+    Map event = [name: attribute, value: value]
+    if (unit != null) event.unit = unit
+    sendEvent(event)
 }
-// Fixed-window batching: continuous reports cannot indefinitely defer updates.
-private void queueAggregateUpdate() {
-    Long stamp = now()
-    Long pending = (atomicState.aggregateQueuedAt ?: 0L) as Long
-    if (pending > 0L && stamp - pending < 15000L) return
-    atomicState.aggregateQueuedAt = stamp
-    runIn(2, "flushAggregates", [overwrite: true])
+// Substitute the new value for the changed child. Hubitat child sendEvent()
+// need not be reflected by currentValue() synchronously in the same parse call.
+private List aggregateInputs(String attribute, def changedChild = null, def changedValue = null) {
+    String changedDni = changedChild?.deviceNetworkId
+    return getChildDevices().collect { ch ->
+        (changedDni && ch.deviceNetworkId == changedDni) ? changedValue : ch.currentValue(attribute)
+    }.findAll { it != null }
 }
-
-void flushAggregates() {
-    atomicState.aggregateQueuedAt = 0L
-    updateAggregateSwitch()
-    updateAggregatePower()
-    updateAggregateEnergy()
-    updateAggregateVoltage()
-    updateAggregateCurrent()
+private void updateAggregateSwitch(def child = null, def value = null) {
+    List vals = aggregateInputs("switch", child, value).findAll { it in ["on", "off"] }
+    if (vals) publishAggregate("switch", vals.contains("on") ? "on" : "off")
 }
-
-private void updateAggregateSwitch() {
-    List vals = getChildDevices().collect { it.currentValue("switch") }.findAll { it in ["on", "off"] }
-    if (vals) sendEvent(name: "switch", value: vals.contains("on") ? "on" : "off")
+private void updateAggregatePower(def child = null, def value = null) {
+    List vals = aggregateInputs("power", child, value)
+    if (vals) publishAggregate("power", vals.collect { it as BigDecimal }.sum().setScale(3, BigDecimal.ROUND_HALF_UP), "W")
 }
-private void updateAggregatePower() {
-    List vals = getChildDevices().collect { it.currentValue("power") }.findAll { it != null }
-    if (vals) sendEvent(name: "power", value: vals.collect { it as BigDecimal }.sum().setScale(3, BigDecimal.ROUND_HALF_UP), unit: "W")
+private void updateAggregateVoltage(def child = null, def value = null) {
+    List vals = aggregateInputs("voltage", child, value)
+    if (vals) publishAggregate("voltage", (vals.collect { it as BigDecimal }.sum() / vals.size()).setScale(3, BigDecimal.ROUND_HALF_UP), "V")
 }
-private void updateAggregateEnergy() {
-    List vals = getChildDevices().collect { it.currentValue("energy") }.findAll { it != null }
-    if (vals) sendEvent(name: "energy", value: vals.collect { it as BigDecimal }.sum().setScale(6, BigDecimal.ROUND_HALF_UP), unit: "kWh")
-}
-private void updateAggregateVoltage() {
-    List vals = getChildDevices().collect { it.currentValue("voltage") }.findAll { it != null }
-    if (vals) sendEvent(name: "voltage", value: (vals.collect { it as BigDecimal }.sum() / vals.size()).setScale(3, BigDecimal.ROUND_HALF_UP), unit: "V")
-}
-private void updateAggregateCurrent() {
-    List vals = getChildDevices().collect { it.currentValue("amperage") }.findAll { it != null }
-    if (vals) sendEvent(name: "amperage", value: vals.collect { it as BigDecimal }.sum().setScale(3, BigDecimal.ROUND_HALF_UP), unit: "A")
+private void updateAggregateCurrent(def child = null, def value = null) {
+    List vals = aggregateInputs("amperage", child, value)
+    if (vals) publishAggregate("amperage", vals.collect { it as BigDecimal }.sum().setScale(3, BigDecimal.ROUND_HALF_UP), "A")
 }
 void componentOn(def child) { Integer ep = parseEndpoint(child.getDataValue("endpoint")); if (ep != null) invokeOutlet(ep, 0x01) }
 void componentOff(def child) { Integer ep = parseEndpoint(child.getDataValue("endpoint")); if (ep != null) invokeOutlet(ep, 0x00) }
 void componentRefresh(def child) { Integer ep = parseEndpoint(child.getDataValue("endpoint")); if (ep != null) readEndpoint(ep) }
-void componentInitialize(def child) { componentRefresh(child) }
+void componentInitialize(def child) { /* Subscription provides initial values; no automatic refresh storm. */ }
 private void readEndpoint(Integer ep) {
-    if (!allowRefresh("lastOutletRefresh${ep}".toString(), 10000L)) return
-    def child = getChildDevice("${device.deviceNetworkId}-outlet-${ep}")
-    Integer meterEp = parseEndpoint(child?.getDataValue("meterEndpoint")) ?: meterEndpointFor(ep, outletEndpoints())
-    List<Map<String, String>> paths = [
-        matter.attributePath(ep, onOffCluster(), 0x0000),
-        matter.attributePath(meterEp, powerCluster(), 0x0008),
-        matter.attributePath(meterEp, powerCluster(), 0x000B),
-        matter.attributePath(meterEp, powerCluster(), 0x000C),
-        matter.attributePath(meterEp, energyCluster(), 0x0001)
-    ]
+    List paths = [matter.attributePath(ep, onOffCluster(), 0x0000)]
+    if (isPowerEnabled()) {
+        def child = getChildDevice("${device.deviceNetworkId}-outlet-${ep}")
+        Integer meterEp = parseEndpoint(child?.getDataValue("meterEndpoint")) ?: ep
+        paths << matter.attributePath(meterEp, powerCluster(), 0x0008)
+        paths << matter.attributePath(meterEp, powerCluster(), 0x000B)
+        paths << matter.attributePath(meterEp, powerCluster(), 0x000C)
+    }
     sendHubCommand(new hubitat.device.HubAction(matter.readAttributes(paths), hubitat.device.Protocol.MATTER))
 }
